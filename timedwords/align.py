@@ -50,13 +50,26 @@ WHAT IT CHECKS, AND WHY EACH CHECK MEASURES SOMETHING:
      independent of both. On the Haftarah the aligners disputed one word, and
      the dip agreed with the shipped time on it.
 
+  D  A word lit for under 0.15 s at the end of a stretch of sound was squeezed
+     there, not sung there.
+
   A word is accepted when either aligner is within 200 ms of it (B), or the dip
-  is within 100 ms (C); any other word, and any word whose recheck failed, is
-  unverified and listed to be checked by ear.
+  is within 100 ms (C); any other word, any word whose recheck failed, any
+  squeezed word (D) and any word before unlit sound (E), is unverified and
+  listed to be checked by ear.
+
+  E  Sound that resumes after a pause of 0.4 s, with no word starting on it
+     for half a second, is the word before it held across the pause, or that
+     word sung there and lit early: that word is unverified.
+  F  The start. Both aligners are asked where the first word starts when
+     anything may come before it, twice each. When none of the four is within
+     0.5 s of the first word's time, the reading may have started on a spoken
+     introduction: with --from the first word is unverified, without it the
+     gate fails.
 
   The gate FAILS if the word count does not match the reading, if the times are
   not strictly increasing, if any word overlaps the pauses by more than 0.12 s,
-  if more than 4 words are unverified, or if no recheck ran at all.
+  if more than 4 words are unverified, if no recheck ran at all, or on F.
 
 COST: nothing. Both models run locally.
 """
@@ -193,6 +206,12 @@ class _Ctc:
     def token(self, w):
         return ' '.join(str(i) for i in self.ids(w))
 
+    def logprobs(self, wav):
+        iv = torch.from_numpy(self.fe(wav, sampling_rate=SR, return_tensors='np').input_values)
+        with torch.inference_mode():
+            lg = self.model(iv).logits
+        return torch.log_softmax(lg, -1), iv.shape[1] / lg.shape[1]
+
     def __call__(self, wav, words):
         per = [self.ids(w) for w in words]
         if not per: raise ValueError('no words')
@@ -201,10 +220,7 @@ class _Ctc:
         for i, ids in enumerate(per):
             if i and self.sep is not None: targets.append(self.sep); owner.append(-1)
             for t in ids: targets.append(t); owner.append(i)
-        iv = torch.from_numpy(self.fe(wav, sampling_rate=SR, return_tensors='np').input_values)
-        with torch.inference_mode():
-            lg = self.model(iv).logits
-        lp = torch.log_softmax(lg, -1); ratio = iv.shape[1] / lg.shape[1]
+        lp, ratio = self.logprobs(wav)
         al, sc = AF.forced_align(lp, torch.tensor([targets]), blank=self.blank)
         spans = AF.merge_tokens(al[0], sc[0], blank=self.blank)
         if len(spans) != len(targets): raise ValueError(f'{len(spans)} spans for {len(targets)} targets')
@@ -341,6 +357,8 @@ def align(audio, words, t0=None, t1=None, log=print):
         for i in range(1, len(idx)):
             if idx[i] < idx[i - 1]: idx[i] = idx[i - 1]
         starts, ends = close(words, idx, starts, reg)
+    if rehome(idx, starts, ends, reg, how):
+        starts, ends = close(words, idx, starts, reg)
     return x, reg, ps, db, hop, starts, ends, how, m, h
 
 def pick_start(first, onset, sm, sh, db, hop):
@@ -374,6 +392,57 @@ def close(words, idx, starts, reg):
         if ends[i] < starts[i] + 0.02: ends[i] = starts[i] + 0.02
     return starts, ends
 
+SHORT = 0.15   # a word lit for less than this was squeezed, not sung
+
+def rehome(idx, starts, ends, reg, how):
+    """A word squeezed onto the tail of the stretch before it starts where the next stretch does, when that stretch
+    holds no word. The models disagreed on its stretch, the earlier one won, and close() clamped it to the last 0.03 s.
+    On 28 recordings this moved eight words, 0.15 to 0.57 s later, each onto sound no word had."""
+    moved = 0
+    for i in range(1, len(starts)):
+        r = idx[i] + 1
+        if ends[i] - starts[i] >= SHORT or idx[i - 1] != idx[i] or r >= len(reg): continue
+        if starts[i] < reg[idx[i]][1] - 0.05 or reg[r][1] - reg[r][0] < SHORT: continue
+        if i + 1 < len(starts) and idx[i + 1] <= r: continue
+        idx[i] = r; starts[i] = reg[r][0]; how[i] = 'next stretch'; moved += 1
+    return moved
+
+def unlit(starts, reg, pause=0.4, run=0.5, near=0.3):
+    """Sound that resumes after a pause of `pause`, on which no word starts within `near`, and which runs `run` before
+    any word does: [(the word before it, when the sound resumes)]. That word is held across the pause, or it is sung
+    here and lit early. Of ten on a cantor's recordings, eight were lit early, by 0.6 to 1.5 s; two were hyphenated
+    words sung in two breaths."""
+    out = []
+    for k in range(1, len(reg)):
+        a, b = reg[k]
+        if a <= starts[0] or a >= starts[-1] or a - reg[k - 1][1] < pause: continue
+        if any(abs(s - a) <= near for s in starts): continue
+        nxt = next(i for i, s in enumerate(starts) if s > a)
+        if min(starts[nxt], b) - a >= run: out.append((nxt - 1, a))
+    return out
+
+def heard_starts(al, wav, words, stars=(0.0, -0.5)):
+    """Where one model hears the first word start when anything may come before it: a wildcard that matches any sound
+    stands ahead of the text. A free wildcard (0.0) swallows a held first word; a costly one (-0.5 a frame) lets the
+    first word land on a sung Amen. Neither is trusted alone: they are witnesses for start_backed()."""
+    per = [al.ids(w) for w in words]
+    if not per or not all(per): raise ValueError('a word this model cannot spell')
+    lp, ratio = al.logprobs(wav); out = []
+    for star in stars:
+        wild = torch.cat([lp, torch.full((1, lp.shape[1], 1), star)], -1)
+        targets = [lp.shape[2]]
+        for i, ids in enumerate(per):
+            if i and al.sep is not None: targets.append(al.sep)
+            targets += ids
+        aligned, scores = AF.forced_align(wild, torch.tensor([targets]), blank=al.blank)
+        out.append(AF.merge_tokens(aligned[0], scores[0], blank=al.blank)[1].start * ratio / SR)
+    return out
+
+def start_backed(first, heard, tol=0.5):
+    """The first word's time is backed when any witness heard the reading start within `tol` of it. A spoken
+    introduction and a sung Amen put a cantor's first word 3.3 s late, and nothing said so."""
+    return any(abs(first - h) <= tol for h in heard)
+
 # ── the gates ────────────────────────────────────────────────────────────────
 def audit(phon, heb, x, words, starts, log=print):
     """Ask both aligners again, one word at a time, in a bounded window."""
@@ -392,7 +461,7 @@ def audit(phon, heb, x, words, starts, log=print):
         rows.append((i, sm, sh))
     return rows
 
-def check(words, starts, ends, ps, rows, db, hop, log=print):
+def check(words, starts, ends, ps, rows, db, hop, log=print, reg=(), off=0):
     problems = []
     if len(starts) != len(words): problems.append('word count does not match the reading')
     if not all(starts[i] > starts[i - 1] for i in range(1, len(starts))):
@@ -423,7 +492,12 @@ def check(words, starts, ends, ps, rows, db, hop, log=print):
     # either aligner inside 200 ms, or the waveform's own dip inside 100 ms. A
     # word with neither is unverified, and listed for a person to check. So is
     # a word whose recheck threw: nothing witnessed it.
-    unverified = sorted(unverified + threw)
+    squeezed = [i for i in range(1, len(starts)) if ends[i] - starts[i] < SHORT and abs(ends[i - 1] - starts[i]) < 0.005
+                and any(abs(ends[i] - a) < 0.03 for a, _ in ps)]
+    log(f'  D  words left under {SHORT} s at the end of a stretch: {squeezed if squeezed else "none"}')
+    held = unlit(starts, reg) if reg else []
+    log('  E  sound resumes with no word on it: ' + (', '.join(f'word {i} before {t + off:.2f} s' for i, t in held) or 'nowhere'))
+    unverified = sorted(set(unverified + threw + squeezed + [i for i, _ in held]))
     log(f'  ACCEPTED {len(rows) - len(unverified)} of {len(rows)} words; '
         f'unverified: {unverified if unverified else "none"}')
     if len(unverified) > 4:
@@ -452,8 +526,21 @@ def main():
     x, reg, ps, db, hop, starts, ends, how, m, h = align(a.audio, words, a.t0, a.t1)
     from collections import Counter
     print('  boundaries from:', dict(Counter(how)))
-    rows = audit(Phonemes(), Hebrew(), x, words, starts)
-    problems, unverified = check(words, starts, ends, ps, rows, db, hop)
+    phon, heb = Phonemes(), Hebrew()
+    rows = audit(phon, heb, x, words, starts)
+    problems, unverified = check(words, starts, ends, ps, rows, db, hop, reg=reg, off=a.t0 or 0)
+    first = starts[0] + (a.t0 or 0)
+    try:
+        whole = decode(a.audio, None, a.t1)
+        heard = [round(v, 2) for al in (phon, heb) for v in heard_starts(al, whole, words)]
+    except Exception as e:
+        heard = []; print(f'  F  the start could not be checked: {e}')
+    if start_backed(first, heard):
+        print(f'  F  the reading starts at {first:.2f} s; heard with anything before it: {heard}')
+    else:
+        print(f'  F  the first word is at {first:.2f} s, but with anything allowed before it the reading was heard to start at {heard}')
+        if a.t0 is None: problems.append(f'the first word may be on an introduction: listen, then give --from (heard at {heard})')
+        else: unverified = sorted(set(unverified + [0]))
     if problems:
         for p in problems: print('align: ' + p, file=sys.stderr)
         print(f'FAILED: {len(problems)} problem(s) — nothing written', file=sys.stderr)

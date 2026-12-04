@@ -85,6 +85,34 @@ assert A.pick_start(True, 1.2, 2.90, 2.95, flat, 0.01)[0] > 2.8, 'snapped to the
 assert A.pick_start(True, 1.2, 1.25, 1.30, flat, 0.01) == (1.2, 'onset')
 assert A.pick_start(True, 1.2, 2.0, 2.9, flat, 0.01) == (1.2, 'onset'), 'models that disagree do not overrule the onset'
 
+# a word squeezed onto the tail of the stretch before it, with the next stretch holding no word, starts where that
+# stretch does: the models disagreed on its stretch, the earlier one won, and the clamp left it 0.03 s
+reg = [(0.0, 1.0), (1.3, 2.3), (2.6, 3.6)]
+idx, starts, ends, how = [0, 0, 2], [0.1, 0.97, 2.6], [0.97, 1.0, 3.6], ['onset', 'dip', 'onset']
+assert A.rehome(idx, starts, ends, reg, how) == 1 and idx == [0, 1, 2] and starts[1] == 1.3 and how[1] == 'next stretch', (idx, starts)
+# never onto a stretch that has its own word, never a word alone in its stretch, never a word of real length
+for idx, starts, ends in ([0, 0, 1], [0.1, 0.97, 1.3], [0.97, 1.0, 2.3]), ([0, 1, 2], [0.1, 2.27, 2.6], [1.0, 2.3, 3.6]), ([0, 0, 2], [0.1, 0.5, 2.6], [0.5, 1.0, 3.6]):
+    assert A.rehome(idx, starts, ends, reg, ['', '', '']) == 0, (idx, starts)
+# what is still squeezed is listed to be checked by ear, never passed
+rows = [(0, 0.1, 0.1), (1, 0.97, 0.97), (2, 1.3, 1.3)]
+problems, unverified = A.check(['a', 'b', 'c'], [0.1, 0.97, 1.3], [0.97, 1.0, 2.3], [(1.0, 1.3)], rows, db, hop, log=lambda *a: None)
+assert unverified == [1], unverified
+
+# the first word's time needs one witness within half a second: a cantor's first word shipped at 11.0 s when she sang it
+# from 7.8, and the four witnesses heard 12.38, 7.84, 5.06 and 5.34
+assert not A.start_backed(11.0, [12.38, 7.84, 5.06, 5.34]) and A.start_backed(7.78, [12.38, 7.84, 5.06, 5.34])
+assert not A.start_backed(1.5, []), 'a start nobody checked is not backed'
+
+# sound that resumes after a real pause, with no word starting on it for half a second, is the word before it held across
+# the pause, or that word lit early: the word before it is listed. A cantor's "Aharon" lit 2 s early, through all of this
+reg = [(0.0, 1.0), (1.7, 3.0)]
+assert A.unlit([0.1, 0.5, 2.7], reg) == [(1, 1.7)], A.unlit([0.1, 0.5, 2.7], reg)
+assert A.unlit([0.1, 1.75, 2.7], reg) == [] and A.unlit([0.1, 0.5, 2.0], reg) == [], 'a word that starts on it, or soon inside it'
+assert A.unlit([0.1, 0.5, 2.7], [(0.0, 1.0), (1.2, 3.0)]) == [], 'a short pause is inside a word'
+rows = [(0, 0.1, 0.1), (1, 0.5, 0.5), (2, 2.7, 2.7)]
+problems, unverified = A.check(['a', 'b', 'c'], [0.1, 0.5, 2.7], [0.5, 1.0, 3.0], [(1.0, 1.7)], rows, db, hop, log=lambda *a: None, reg=reg)
+assert unverified == [1], unverified
+
 # romanised Hebrew becomes the phoneme model's symbols: digraphs first, the glottal stop, the uvular r
 assert A.sounds("hari'u") == ['h', 'a', 'ʁ', 'i', 'ʔ', 'u'], A.sounds("hari'u")
 assert A.sounds('beshimechah') == ['b', 'e', 'ʃ', 'i', 'm', 'e', 'χ', 'a', 'h']
